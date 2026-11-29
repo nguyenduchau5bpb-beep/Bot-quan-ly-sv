@@ -4,12 +4,13 @@ import threading
 import asyncio
 import sqlite3
 import random
+import string
 import datetime
 from collections import defaultdict, deque
 import discord
 from discord.ext import commands
 from discord import app_commands
-from discord.ui import Button, View, Modal, TextInput
+from discord.ui import Button, View, Modal, TextInput, Select
 from flask import Flask
 import yt_dlp
 
@@ -20,7 +21,7 @@ app = Flask(__name__)
 @app.route("/")
 @app.route("/health")
 def home():
-    return "Bot Discord V10 Ultimate Server Suite đang hoạt động!", 200
+    return "Bot Discord V13 Human-Captcha Guard đang hoạt động!", 200
 
 
 def run_flask():
@@ -44,6 +45,23 @@ def _connect_db() -> sqlite3.Connection:
     return conn
 
 
+def _parse_id_list(raw: str | None) -> list[int]:
+    if not raw:
+        return []
+    result = []
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            val = int(part)
+            if val not in result:
+                result.append(val)
+    return result
+
+
+def _serialize_id_list(ids: list[int]) -> str:
+    return ",".join(str(x) for x in ids)
+
+
 def _init_db_sync():
     conn = _connect_db()
     cursor = conn.cursor()
@@ -57,12 +75,20 @@ def _init_db_sync():
             trap_channel INTEGER,
             log_channel INTEGER,
             ticket_category INTEGER,
+            ticket_roles TEXT DEFAULT '',
+            self_roles TEXT DEFAULT '',
             app_channel INTEGER,
             staff_role INTEGER,
             temp_voice_channel INTEGER,
             badwords TEXT,
             antilink INTEGER DEFAULT 1,
+            antilink_mode TEXT DEFAULT 'all',
+            antilink_channels TEXT DEFAULT '',
+            allowlink_channels TEXT DEFAULT '',
             antispam INTEGER DEFAULT 1,
+            antispam_mode TEXT DEFAULT 'all',
+            antispam_channels TEXT DEFAULT '',
+            allowspam_channels TEXT DEFAULT '',
             antinuke INTEGER DEFAULT 1
         )
     """)
@@ -107,10 +133,18 @@ def _init_db_sync():
         "trap_channel": "ALTER TABLE config ADD COLUMN trap_channel INTEGER",
         "log_channel": "ALTER TABLE config ADD COLUMN log_channel INTEGER",
         "ticket_category": "ALTER TABLE config ADD COLUMN ticket_category INTEGER",
+        "ticket_roles": "ALTER TABLE config ADD COLUMN ticket_roles TEXT DEFAULT ''",
+        "self_roles": "ALTER TABLE config ADD COLUMN self_roles TEXT DEFAULT ''",
         "app_channel": "ALTER TABLE config ADD COLUMN app_channel INTEGER",
         "staff_role": "ALTER TABLE config ADD COLUMN staff_role INTEGER",
         "temp_voice_channel": "ALTER TABLE config ADD COLUMN temp_voice_channel INTEGER",
+        "antilink_mode": "ALTER TABLE config ADD COLUMN antilink_mode TEXT DEFAULT 'all'",
+        "antilink_channels": "ALTER TABLE config ADD COLUMN antilink_channels TEXT DEFAULT ''",
+        "allowlink_channels": "ALTER TABLE config ADD COLUMN allowlink_channels TEXT DEFAULT ''",
         "antispam": "ALTER TABLE config ADD COLUMN antispam INTEGER DEFAULT 1",
+        "antispam_mode": "ALTER TABLE config ADD COLUMN antispam_mode TEXT DEFAULT 'all'",
+        "antispam_channels": "ALTER TABLE config ADD COLUMN antispam_channels TEXT DEFAULT ''",
+        "allowspam_channels": "ALTER TABLE config ADD COLUMN allowspam_channels TEXT DEFAULT ''",
         "antinuke": "ALTER TABLE config ADD COLUMN antinuke INTEGER DEFAULT 1",
     }.items():
         if col not in cfg_cols:
@@ -135,8 +169,10 @@ def _get_config_sync(guild_id: int) -> dict:
     cursor.execute(
         """
         SELECT welcome_channel, goodbye_channel, auto_role, verify_role, trap_channel,
-               log_channel, ticket_category, app_channel, staff_role, temp_voice_channel,
-               badwords, antilink, antispam, antinuke
+               log_channel, ticket_category, ticket_roles, self_roles, app_channel,
+               staff_role, temp_voice_channel, badwords, antilink, antilink_mode,
+               antilink_channels, allowlink_channels, antispam, antispam_mode,
+               antispam_channels, allowspam_channels, antinuke
         FROM config WHERE guild_id = ?
         """,
         (guild_id,),
@@ -145,16 +181,26 @@ def _get_config_sync(guild_id: int) -> dict:
     if not row:
         cursor.execute(
             """
-            INSERT INTO config (guild_id, badwords, antilink, antispam, antinuke)
-            VALUES (?, ?, 1, 1, 1)
+            INSERT INTO config (
+                guild_id, ticket_roles, self_roles, badwords,
+                antilink, antilink_mode, antilink_channels, allowlink_channels,
+                antispam, antispam_mode, antispam_channels, allowspam_channels, antinuke
+            )
+            VALUES (?, '', '', ?, 1, 'all', '', '', 1, 'all', '', '', 1)
             """,
             (guild_id, default_badwords),
         )
         conn.commit()
-        row = (None, None, None, None, None, None, None, None, None, None, default_badwords, 1, 1, 1)
+        row = (
+            None, None, None, None, None,
+            None, None, "", "", None,
+            None, None, default_badwords, 1, "all",
+            "", "", 1, "all",
+            "", "", 1,
+        )
     conn.close()
 
-    words = [w.strip().lower() for w in (row[10] or "").split(",") if w.strip()]
+    words = [w.strip().lower() for w in (row[12] or "").split(",") if w.strip()]
     return {
         "welcome_channel": row[0],
         "goodbye_channel": row[1],
@@ -163,13 +209,21 @@ def _get_config_sync(guild_id: int) -> dict:
         "trap_channel": row[4],
         "log_channel": row[5],
         "ticket_category": row[6],
-        "app_channel": row[7],
-        "staff_role": row[8],
-        "temp_voice_channel": row[9],
+        "ticket_roles": _parse_id_list(row[7]),
+        "self_roles": _parse_id_list(row[8]),
+        "app_channel": row[9],
+        "staff_role": row[10],
+        "temp_voice_channel": row[11],
         "badwords": words,
-        "antilink": int(row[11] if row[11] is not None else 1),
-        "antispam": int(row[12] if row[12] is not None else 1),
-        "antinuke": int(row[13] if row[13] is not None else 1),
+        "antilink": int(row[13] if row[13] is not None else 1),
+        "antilink_mode": (row[14] or "all"),
+        "antilink_channels": _parse_id_list(row[15]),
+        "allowlink_channels": _parse_id_list(row[16]),
+        "antispam": int(row[17] if row[17] is not None else 1),
+        "antispam_mode": (row[18] or "all"),
+        "antispam_channels": _parse_id_list(row[19]),
+        "allowspam_channels": _parse_id_list(row[20]),
+        "antinuke": int(row[21] if row[21] is not None else 1),
     }
 
 
@@ -182,12 +236,20 @@ def _update_config_sync(guild_id: int, key: str, value):
         "trap_channel",
         "log_channel",
         "ticket_category",
+        "ticket_roles",
+        "self_roles",
         "app_channel",
         "staff_role",
         "temp_voice_channel",
         "badwords",
         "antilink",
+        "antilink_mode",
+        "antilink_channels",
+        "allowlink_channels",
         "antispam",
+        "antispam_mode",
+        "antispam_channels",
+        "allowspam_channels",
         "antinuke",
     }
     if key not in allowed:
@@ -348,13 +410,44 @@ async def send_mod_log(guild: discord.Guild | None, title: str, description: str
             pass
 
 
-# --- 3. DANH SÁCH SHOP DANH HIỆU ---
+def is_channel_protected(channel: discord.abc.GuildChannel, enabled: int, mode: str, target_ids: list[int], allowed_ids: list[int]) -> bool:
+    if enabled != 1:
+        return False
+    cid = channel.id
+    parent_id = getattr(channel, "parent_id", None)
+    if cid in allowed_ids or (parent_id and parent_id in allowed_ids):
+        return False
+    if mode == "selected":
+        return cid in target_ids or (bool(parent_id) and parent_id in target_ids)
+    return True
+
+
+def generate_captcha_challenge() -> tuple[str, str]:
+    if random.choice([True, False]):
+        code = "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
+        return f"Nhập chính xác mã xác thực này: **{code}**", code
+    a = random.randint(2, 12)
+    b = random.randint(2, 12)
+    return f"Giải phép tính con người: **{a} + {b} = ?**", str(a + b)
+
+
+# --- 3. DANH SÁCH SHOP DANH HIỆU & CÂU CÀ KHỊA / CHỬI VUI ---
 TITLE_SHOP = {
     "vip": ("VIP Member", 5000),
     "dai_gia": ("Đại Gia Server", 15000),
     "chien_than": ("Chiến Thần Chat", 30000),
     "huyen_thoai": ("Huyền Thoại SV", 60000),
 }
+
+ROAST_LINES = [
+    "{target}, nói chuyện nghe như đang đọc sớ lúc nửa đêm vậy mày?",
+    "Ê {target}, bớt làm màu lại đi, nhìn ngứa mắt thật sự!",
+    "{target}, não đang chạy bằng cơm nguội hay sao mà phát biểu ngáo thế?",
+    "Thôi {target}, im bặt 5 phút cho anh em được thở cái nào!",
+    "{target}, độ tự tin của mày vượt xa trình độ thực tế cả chục cây số rồi đấy!",
+    "Nhìn {target} lú chưa kìa, tấu hài đỉnh của chóp luôn!",
+    "{target}, bớt xàm đi bạn ơi, nghe mà tụt mood cả cái voice!",
+]
 
 
 # --- 4. CORE BOT ---
@@ -364,13 +457,14 @@ intents.members = True
 intents.voice_states = True
 
 
-class UltimateServerBotV10(commands.Bot):
+class HumanCaptchaBotV13(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="!", intents=intents)
         self.start_time = datetime.datetime.now(datetime.timezone.utc)
         self.spam_tracker = defaultdict(lambda: defaultdict(deque))
         self.nuke_tracker = defaultdict(lambda: defaultdict(deque))
         self.temp_voice_channels: set[int] = set()
+        self.pending_captchas: dict[tuple[int, int], tuple[str, int]] = {}
 
     async def setup_hook(self):
         self.add_view(QuickPanelView())
@@ -378,9 +472,10 @@ class UltimateServerBotV10(commands.Bot):
         self.add_view(TicketCloseView())
         self.add_view(ApplicationReviewView())
         self.add_view(VerifyView())
+        self.add_view(SelfRoleView([]))
         try:
             await self.tree.sync()
-            print("Đã đồng bộ Slash Commands V10 Ultimate Server Suite!")
+            print("Đã đồng bộ Slash Commands V13 Human-Captcha Guard!")
         except discord.HTTPException as e:
             print(f"Cảnh báo đồng bộ lệnh (sẽ thử lại bằng /sync): {e}")
 
@@ -393,7 +488,7 @@ class UltimateServerBotV10(commands.Bot):
         return len(dq)
 
 
-bot = UltimateServerBotV10()
+bot = HumanCaptchaBotV13()
 
 
 @bot.tree.error
@@ -415,21 +510,20 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 
 @bot.event
 async def on_ready():
-    print(f"Bot V10 {bot.user} đã online!")
+    print(f"Bot V13 {bot.user} đã online!")
     try:
-        await bot.change_presence(activity=discord.Game(name="/menu | /tuyenadmin | V10"))
+        await bot.change_presence(activity=discord.Game(name="/menu | Human Captcha | V13"))
     except discord.HTTPException:
         pass
 
 
-# --- 5. TEMP VOICE (TỰ ĐỘNG TẠO KÊNH THOẠI RIÊNG) ---
+# --- 5. TEMP VOICE ---
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
     guild = member.guild
     cfg = await get_server_config(guild.id)
     hub_id = cfg.get("temp_voice_channel")
 
-    # Vào kênh Hub -> tạo kênh thoại riêng và kéo vào
     if hub_id and after.channel and after.channel.id == hub_id:
         category = after.channel.category
         overwrites = {
@@ -448,7 +542,6 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
         except discord.HTTPException:
             pass
 
-    # Rời kênh tạm -> nếu trống thì tự xóa
     if before.channel and before.channel.id in bot.temp_voice_channels:
         if len(before.channel.members) == 0:
             bot.temp_voice_channels.discard(before.channel.id)
@@ -458,36 +551,173 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                 pass
 
 
-# --- 6. VERIFY / NỘI QUY SERVER ---
+# --- 6. XÁC THỰC CON NGƯỜI (HUMAN CAPTCHA MODAL + BUTTON) ---
+class HumanCaptchaModal(Modal, title="XÁC THỰC BẠN LÀ CON NGƯỜI"):
+    answer_input = TextInput(
+        label="Nhập đáp án / mã xác thực",
+        placeholder="Nhập chính xác mã hoặc kết quả phép tính...",
+        required=True,
+        max_length=40,
+    )
+
+    def __init__(self, expected_answer: str):
+        super().__init__()
+        self.expected_answer = expected_answer.strip().lower()
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member):
+            return
+        key = (guild.id, interaction.user.id)
+        user_ans = self.answer_input.value.strip().lower()
+
+        if user_ans != self.expected_answer:
+            _, fails = bot.pending_captchas.get(key, (self.expected_answer, 0))
+            fails += 1
+            new_prompt, new_ans = generate_captcha_challenge()
+            bot.pending_captchas[key] = (new_ans, fails)
+            await interaction.response.send_message(
+                f"❌ Sai mã xác thực (lần thử sai: **{fails}/3**). Thử thách mới: {new_prompt}\nBấm nút xác thực lại để thử nhé!",
+                ephemeral=True,
+            )
+            return
+
+        bot.pending_captchas.pop(key, None)
+        cfg = await get_server_config(guild.id)
+        role_id = cfg["verify_role"] or cfg["auto_role"]
+        if not role_id:
+            await interaction.response.send_message(
+                "✅ Đã xác thực con người thành công! (Lưu ý: Server chưa đặt Role xác minh — dùng `/setautorole` hoặc `/createverifychannel`).",
+                ephemeral=True,
+            )
+            return
+
+        role = guild.get_role(role_id)
+        if not role:
+            await interaction.response.send_message("Không tìm thấy Role xác minh.", ephemeral=True)
+            return
+
+        if role in interaction.user.roles:
+            await interaction.response.send_message(f"✅ Bạn đã xác thực con người và có role **{role.name}** rồi!", ephemeral=True)
+            return
+
+        try:
+            await interaction.user.add_roles(role, reason="Vượt qua xác thực con người (Human Captcha)")
+            await send_mod_log(
+                guild,
+                "Xác thực con người thành công",
+                f"Thành viên: {interaction.user.mention} (`{interaction.user.id}`) đã nhận role **{role.name}**.",
+                discord.Color.green(),
+            )
+            await interaction.response.send_message(
+                f"🎉 Xác thực con người thành công! Chào mừng bạn tới **{guild.name}**, đã cấp role **{role.name}**!",
+                ephemeral=True,
+            )
+        except discord.HTTPException:
+            await interaction.response.send_message(
+                "❌ Xác thực đúng nhưng Bot không đủ quyền cấp role (hãy kéo role của Bot lên cao hơn role cần cấp).",
+                ephemeral=True,
+            )
+
+
 class VerifyView(View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Tôi Đồng Ý & Xác Minh", style=discord.ButtonStyle.success, custom_id="v10_verify_btn")
+    @discord.ui.button(label="Xác Thực Con Người (Nhận Role)", style=discord.ButtonStyle.success, custom_id="v13_verify_btn")
     async def verify_btn(self, interaction: discord.Interaction, button: Button):
         guild = interaction.guild
         if not guild or not isinstance(interaction.user, discord.Member):
             return
         cfg = await get_server_config(guild.id)
         role_id = cfg["verify_role"] or cfg["auto_role"]
-        if not role_id:
-            await interaction.response.send_message("Server chưa cấu hình Role xác minh (`/verifypanel`).", ephemeral=True)
-            return
-        role = guild.get_role(role_id)
-        if not role:
-            await interaction.response.send_message("Không tìm thấy Role xác minh.", ephemeral=True)
-            return
-        if role in interaction.user.roles:
-            await interaction.response.send_message("Bạn đã xác minh trước đó rồi!", ephemeral=True)
-            return
-        try:
-            await interaction.user.add_roles(role, reason="Xác minh thành viên qua nút bấm")
-            await interaction.response.send_message(f"Xác minh thành công! Bạn đã nhận role **{role.name}**.", ephemeral=True)
-        except discord.HTTPException:
-            await interaction.response.send_message("Bot không đủ quyền cấp role (hãy kéo role của Bot lên cao hơn).", ephemeral=True)
+        if role_id:
+            role = guild.get_role(role_id)
+            if role and role in interaction.user.roles:
+                await interaction.response.send_message(f"Bạn đã xác thực và đang giữ role **{role.name}** rồi!", ephemeral=True)
+                return
+
+        key = (guild.id, interaction.user.id)
+        if key in bot.pending_captchas:
+            expected_ans, _ = bot.pending_captchas[key]
+        else:
+            _, expected_ans = generate_captcha_challenge()
+            bot.pending_captchas[key] = (expected_ans, 0)
+
+        prompt_text, fresh_ans = generate_captcha_challenge()
+        bot.pending_captchas[key] = (fresh_ans, bot.pending_captchas[key][1])
+        modal = HumanCaptchaModal(fresh_ans)
+        modal.title = f"CAPTCHA: {prompt_text[:35]}"
+        await interaction.response.send_modal(modal)
 
 
-# --- 7. TUYỂN ADMIN / STAFF (MODAL + DUYỆT / TỪ CHỐI) ---
+# --- 7. KÊNH LẤY ROLE TỰ CHỌN (SELF-ROLE) ---
+class SelfRoleSelect(Select):
+    def __init__(self, role_ids: list[int]):
+        options = []
+        for rid in role_ids[:25]:
+            options.append(discord.SelectOption(label=f"Role ID: {rid}", value=str(rid), description="Bấm chọn để bật/tắt role này"))
+        if not options:
+            options.append(discord.SelectOption(label="Chưa có role nào được cấu hình", value="none"))
+        super().__init__(
+            placeholder="Chọn role bạn muốn lấy hoặc gỡ...",
+            min_values=0,
+            max_values=max(1, len(options)),
+            options=options,
+            custom_id="v13_selfrole_select",
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member):
+            return
+        cfg = await get_server_config(guild.id)
+        configured_ids = set(cfg["self_roles"])
+        if not configured_ids:
+            await interaction.response.send_message("Server chưa cấu hình danh sách Self-Role (`/addselfrole`).", ephemeral=True)
+            return
+
+        selected_ids = {int(v) for v in self.values if v.isdigit()}
+        added, removed, failed = [], [], []
+
+        for rid in configured_ids:
+            role = guild.get_role(rid)
+            if not role:
+                continue
+            should_have = rid in selected_ids
+            has_role = role in interaction.user.roles
+            if should_have and not has_role:
+                try:
+                    await interaction.user.add_roles(role, reason="Self-role tự chọn")
+                    added.append(role.name)
+                except discord.HTTPException:
+                    failed.append(role.name)
+            elif not should_have and has_role:
+                try:
+                    await interaction.user.remove_roles(role, reason="Self-role gỡ bỏ")
+                    removed.append(role.name)
+                except discord.HTTPException:
+                    failed.append(role.name)
+
+        parts = []
+        if added:
+            parts.append(f"✅ Đã thêm: **{', '.join(added)}**")
+        if removed:
+            parts.append(f"🗑️ Đã gỡ: **{', '.join(removed)}**")
+        if failed:
+            parts.append(f"⚠️ Lỗi quyền (kiểm tra thứ tự role bot): **{', '.join(failed)}**")
+        if not parts:
+            parts.append("Không có thay đổi role nào.")
+        await interaction.response.send_message("\n".join(parts), ephemeral=True)
+
+
+class SelfRoleView(View):
+    def __init__(self, role_ids: list[int]):
+        super().__init__(timeout=None)
+        self.add_item(SelfRoleSelect(role_ids))
+
+
+# --- 8. TUYỂN ADMIN / STAFF ---
 class RejectReasonModal(Modal, title="Từ Chối Đơn Đăng Ký"):
     reason_input = TextInput(
         label="Lý do từ chối",
@@ -551,7 +781,7 @@ class ApplicationReviewView(View):
                     return None
         return None
 
-    @discord.ui.button(label="Duyệt Đơn", style=discord.ButtonStyle.success, custom_id="v10_app_approve")
+    @discord.ui.button(label="Duyệt Đơn", style=discord.ButtonStyle.success, custom_id="v13_app_approve")
     async def approve_btn(self, interaction: discord.Interaction, button: Button):
         if not isinstance(interaction.user, discord.Member) or not (
             interaction.user.guild_permissions.administrator or interaction.user.guild_permissions.manage_guild
@@ -603,7 +833,7 @@ class ApplicationReviewView(View):
         )
         await interaction.response.send_message(f"Đã duyệt đơn! ({role_note})", ephemeral=True)
 
-    @discord.ui.button(label="Từ Chối", style=discord.ButtonStyle.danger, custom_id="v10_app_reject")
+    @discord.ui.button(label="Từ Chối", style=discord.ButtonStyle.danger, custom_id="v13_app_reject")
     async def reject_btn(self, interaction: discord.Interaction, button: Button):
         if not isinstance(interaction.user, discord.Member) or not (
             interaction.user.guild_permissions.administrator or interaction.user.guild_permissions.manage_guild
@@ -625,18 +855,8 @@ class ApplicationReviewView(View):
 
 
 class AdminApplyModal(Modal, title="ĐƠN ĐĂNG KÝ TUYỂN ADMIN / STAFF"):
-    discord_name = TextInput(
-        label="1. Tên Discord *",
-        placeholder="VD: user_discord",
-        required=True,
-        max_length=100,
-    )
-    age = TextInput(
-        label="2. Tuổi *",
-        placeholder="VD: 18",
-        required=True,
-        max_length=20,
-    )
+    discord_name = TextInput(label="1. Tên Discord *", placeholder="VD: user_discord", required=True, max_length=100)
+    age = TextInput(label="2. Tuổi *", placeholder="VD: 18", required=True, max_length=20)
     reason = TextInput(
         label="3. Lý do muốn làm admin *",
         style=discord.TextStyle.paragraph,
@@ -709,7 +929,7 @@ class AdminApplyModal(Modal, title="ĐƠN ĐĂNG KÝ TUYỂN ADMIN / STAFF"):
             )
 
 
-# --- 8. GIVEAWAY ---
+# --- 9. GIVEAWAY ---
 class GiveawayView(View):
     def __init__(self, prize: str, host_id: int):
         super().__init__(timeout=None)
@@ -717,7 +937,7 @@ class GiveawayView(View):
         self.host_id = host_id
         self.entries: set[int] = set()
 
-    @discord.ui.button(label="Tham Gia Giveaway", style=discord.ButtonStyle.primary, custom_id="v10_ga_join")
+    @discord.ui.button(label="Tham Gia Giveaway", style=discord.ButtonStyle.primary, custom_id="v13_ga_join")
     async def join_btn(self, interaction: discord.Interaction, button: Button):
         uid = interaction.user.id
         if uid in self.entries:
@@ -730,7 +950,7 @@ class GiveawayView(View):
                 ephemeral=True,
             )
 
-    @discord.ui.button(label="Bốc Thăm (Admin/Host)", style=discord.ButtonStyle.success, custom_id="v10_ga_draw")
+    @discord.ui.button(label="Bốc Thăm (Admin/Host)", style=discord.ButtonStyle.success, custom_id="v13_ga_draw")
     async def draw_btn(self, interaction: discord.Interaction, button: Button):
         is_allowed = (
             interaction.user.id == self.host_id
@@ -752,7 +972,7 @@ class GiveawayView(View):
         )
 
 
-# --- 9. ANTI-NUKE HỆ THỐNG ---
+# --- 10. ANTI-NUKE HỆ THỐNG ---
 async def handle_possible_nuke(guild: discord.Guild, action_name: str, audit_action: discord.AuditLogAction):
     cfg = await get_server_config(guild.id)
     if cfg["antinuke"] != 1 or not guild.me or not guild.me.guild_permissions.view_audit_log:
@@ -803,19 +1023,14 @@ async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
 @bot.event
 async def on_member_ban(guild: discord.Guild, user: discord.User):
     await handle_possible_nuke(guild, "Ban thành viên hàng loạt", discord.AuditLogAction.ban)
-    await send_mod_log(
-        guild,
-        "Thành viên bị Ban",
-        f"Người dùng: **{user}** (`{user.id}`)",
-        discord.Color.dark_red(),
-    )
+    await send_mod_log(guild, "Thành viên bị Ban", f"Người dùng: **{user}** (`{user.id}`)", discord.Color.dark_red())
 
 
-# --- 10. LOG TIN NHẮN, CHÀO MỪNG & TIỄN BIỆT ---
+# --- 11. LOG, CHÀO MỪNG & TIỄN BIỆT ---
 @bot.event
 async def on_member_join(member: discord.Member):
     cfg = await get_server_config(member.guild.id)
-    if cfg["auto_role"]:
+    if cfg["auto_role"] and not cfg["verify_role"]:
         role = member.guild.get_role(cfg["auto_role"])
         if role:
             try:
@@ -882,19 +1097,19 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
         )
 
 
-# --- 11. GIAO DIỆN PHÍM BẤM (QUICK PANEL & TICKET) ---
+# --- 12. QUICK PANEL & TICKET PHÂN QUYỀN ĐÚNG ROLE ĐÃ ĐẶT ---
 class QuickPanelView(View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Điểm Danh (+2k Xu)", style=discord.ButtonStyle.green, custom_id="v10_daily")
+    @discord.ui.button(label="Điểm Danh (+2k Xu)", style=discord.ButtonStyle.green, custom_id="v13_daily")
     async def daily_btn(self, interaction: discord.Interaction, button: Button):
         u = await get_user(interaction.user.id)
         u["xu"] += 2000
         await update_user(interaction.user.id, u["xu"], u["warns"], u["xp"], u["level"], u["title"], u["afk_reason"])
         await interaction.response.send_message(f"Nhận thành công **2,000 Xu**! (Ví: {u['xu']:,} Xu)", ephemeral=True)
 
-    @discord.ui.button(label="Xem Hồ Sơ", style=discord.ButtonStyle.blurple, custom_id="v10_rank")
+    @discord.ui.button(label="Xem Hồ Sơ", style=discord.ButtonStyle.blurple, custom_id="v13_rank")
     async def rank_btn(self, interaction: discord.Interaction, button: Button):
         u = await get_user(interaction.user.id)
         embed = discord.Embed(title=f"HỒ SƠ: {interaction.user.display_name}", color=discord.Color.dark_blue())
@@ -905,7 +1120,7 @@ class QuickPanelView(View):
         embed.add_field(name="Cảnh cáo", value=f"{u['warns']}/3", inline=True)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @discord.ui.button(label="Vay Nóng", style=discord.ButtonStyle.red, custom_id="v10_loan")
+    @discord.ui.button(label="Vay Nóng", style=discord.ButtonStyle.red, custom_id="v13_loan")
     async def loan_btn(self, interaction: discord.Interaction, button: Button):
         u = await get_user(interaction.user.id)
         if u["xu"] >= 200:
@@ -920,7 +1135,7 @@ class TicketCloseView(View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Đóng Ticket", style=discord.ButtonStyle.danger, custom_id="v10_close_ticket")
+    @discord.ui.button(label="Đóng Ticket", style=discord.ButtonStyle.danger, custom_id="v13_close_ticket")
     async def close_ticket_btn(self, interaction: discord.Interaction, button: Button):
         if not interaction.channel or not isinstance(interaction.channel, discord.TextChannel):
             return
@@ -943,7 +1158,7 @@ class TicketOpenView(View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Tạo Ticket Hỗ Trợ", style=discord.ButtonStyle.green, custom_id="v10_open_ticket")
+    @discord.ui.button(label="Tạo Ticket Hỗ Trợ", style=discord.ButtonStyle.green, custom_id="v13_open_ticket")
     async def open_ticket_btn(self, interaction: discord.Interaction, button: Button):
         guild = interaction.guild
         if not guild or not isinstance(interaction.user, discord.Member) or not guild.me:
@@ -958,26 +1173,39 @@ class TicketOpenView(View):
             interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
             guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True),
         }
-        for role in guild.roles:
-            if role.permissions.administrator or role.permissions.manage_messages:
-                overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+
+        ping_mentions = []
+        if cfg["ticket_roles"]:
+            for rid in cfg["ticket_roles"]:
+                r = guild.get_role(rid)
+                if r:
+                    overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+                    ping_mentions.append(r.mention)
+        else:
+            for role in guild.roles:
+                if role.permissions.administrator or role.permissions.manage_messages:
+                    overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
 
         safe_name = f"ticket-{interaction.user.name.lower()[:12]}-{random.randint(100, 999)}"
         try:
             channel = await guild.create_text_channel(name=safe_name, category=category, overwrites=overwrites, reason="Mở ticket hỗ trợ")
             await create_ticket_record(channel.id, guild.id, interaction.user.id)
             embed = discord.Embed(
-                title="TICKET HỖ TRỢ",
-                description=f"Chào {interaction.user.mention}, hãy trình bày vấn đề của bạn. Đội ngũ quản trị sẽ phản hồi sớm nhất!",
+                title="TICKET HỖ TRỢ RIÊNG",
+                description=(
+                    f"Chào {interaction.user.mention}, phòng chat riêng của bạn đã sẵn sàng!\n"
+                    f"Đội ngũ hỗ trợ: {', '.join(ping_mentions) if ping_mentions else 'Ban Quản Trị'}"
+                ),
                 color=discord.Color.green(),
             )
-            await channel.send(content=interaction.user.mention, embed=embed, view=TicketCloseView())
-            await interaction.response.send_message(f"Đã mở ticket tại {channel.mention}!", ephemeral=True)
+            mention_text = " ".join([interaction.user.mention] + ping_mentions)
+            await channel.send(content=mention_text, embed=embed, view=TicketCloseView())
+            await interaction.response.send_message(f"Đã mở phòng ticket riêng tại {channel.mention}!", ephemeral=True)
         except discord.HTTPException as e:
             await interaction.response.send_message(f"Không thể tạo kênh ticket: `{e}`", ephemeral=True)
 
 
-# --- 12. KÊNH BẪY BAN NUKER/SPAMMER, AFK, ANTI-SPAM, ANTI-LINK, TỪ CẤM & XP ---
+# --- 13. KÊNH BẪY, ANTI-SPAM & ANTI-LINK THEO KÊNH, TỪ CẤM, AFK & XP ---
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
@@ -987,7 +1215,6 @@ async def on_message(message: discord.Message):
     is_staff = bool(member and (member.guild_permissions.administrator or member.guild_permissions.manage_guild))
     cfg = await get_server_config(message.guild.id)
 
-    # Kênh bẫy: nhắn vào -> xóa & BAN ngay lập tức
     if cfg["trap_channel"] and message.channel.id == cfg["trap_channel"] and not is_staff:
         try:
             await message.delete()
@@ -1006,8 +1233,14 @@ async def on_message(message: discord.Message):
                 pass
         return
 
-    # Chống spam nhanh (>= 5 tin / 6s)
-    if cfg["antispam"] == 1 and not is_staff and member:
+    spam_active = is_channel_protected(
+        message.channel,
+        cfg["antispam"],
+        cfg["antispam_mode"],
+        cfg["antispam_channels"],
+        cfg["allowspam_channels"],
+    )
+    if spam_active and not is_staff and member:
         now = datetime.datetime.now(datetime.timezone.utc).timestamp()
         dq = bot.spam_tracker[message.guild.id][member.id]
         dq.append(now)
@@ -1031,18 +1264,23 @@ async def on_message(message: discord.Message):
 
     content = (message.content or "").lower()
 
-    # Chống link
-    if cfg["antilink"] == 1 and ("http://" in content or "https://" in content or "discord.gg/" in content):
+    link_active = is_channel_protected(
+        message.channel,
+        cfg["antilink"],
+        cfg["antilink_mode"],
+        cfg["antilink_channels"],
+        cfg["allowlink_channels"],
+    )
+    if link_active and ("http://" in content or "https://" in content or "discord.gg/" in content):
         if member and not member.guild_permissions.manage_messages:
             try:
                 await message.delete()
-                await member.timeout(datetime.timedelta(minutes=10), reason="Gửi link trái phép")
-                await message.channel.send(f"{member.mention} gửi link không được phép, bị timeout 10 phút!", delete_after=5)
+                await member.timeout(datetime.timedelta(minutes=10), reason="Gửi link ở kênh không cho phép")
+                await message.channel.send(f"{member.mention} kênh này không cho phép gửi link, bị timeout 10 phút!", delete_after=5)
             except discord.HTTPException:
                 pass
             return
 
-    # Lọc từ cấm
     for word in cfg["badwords"]:
         if word and word in content:
             try:
@@ -1065,7 +1303,6 @@ async def on_message(message: discord.Message):
                     pass
             return
 
-    # Tắt AFK nếu người dùng tự nhắn tin lại
     u = await get_user(message.author.id)
     afk_reason = u["afk_reason"]
     if afk_reason:
@@ -1075,7 +1312,6 @@ async def on_message(message: discord.Message):
         except discord.HTTPException:
             pass
 
-    # Báo trạng thái AFK nếu nhắc tới người đang AFK
     if message.mentions:
         for mentioned in message.mentions:
             if mentioned.id != message.author.id and not mentioned.bot:
@@ -1089,7 +1325,6 @@ async def on_message(message: discord.Message):
                     except discord.HTTPException:
                         pass
 
-    # Cộng XP & Level
     xp = u["xp"] + random.randint(15, 30)
     level = u["level"]
     if xp >= level * 100:
@@ -1104,7 +1339,7 @@ async def on_message(message: discord.Message):
     await bot.process_commands(message)
 
 
-# --- 13. HỆ THỐNG NHẠC ---
+# --- 14. HỆ THỐNG NHẠC ---
 ytdl_format_options = {"format": "bestaudio/best", "noplaylist": True, "quiet": True}
 ffmpeg_options = {"options": "-vn"}
 ytdl = yt_dlp.YoutubeDL(ytdl_format_options)
@@ -1169,49 +1404,71 @@ async def stop(interaction: discord.Interaction):
         await interaction.response.send_message("Bot hiện không ở trong Voice Channel.", ephemeral=True)
 
 
-# --- 14. LỆNH MENU, TUYỂN ADMIN, SHOP & CỘNG ĐỒNG ---
-@bot.tree.command(name="menu", description="Xem toàn bộ danh sách lệnh Server Suite V10")
+# --- 15. LỆNH MENU, CHỬI THẲNG MẶT / CÀ KHỊA & TIỆN ÍCH CỘNG ĐỒNG ---
+@bot.tree.command(name="menu", description="Xem toàn bộ danh sách lệnh Human-Captcha V13")
 async def menu(interaction: discord.Interaction):
     embed = discord.Embed(
-        title="KHO LỆNH BOT V10 ULTIMATE SERVER SUITE",
-        description="Tuyển Admin/Staff, Verify, Temp Voice, Ticket, Anti-Nuke, Shop Danh Hiệu, Nhạc & Mini-Game.",
+        title="KHO LỆNH BOT V13 HUMAN-CAPTCHA GUARD",
+        description="Kênh riêng xác thực con người nhận Role, Ticket 1-click đúng Role, Self-Role, Chửi thẳng mặt vui, Anti-Link/Spam theo kênh.",
         color=discord.Color.purple(),
     )
     embed.add_field(
-        name="Tuyển Nhân Sự & Cộng Đồng",
-        value="`/tuyenadmin`, `/gopy`, `/baocao`, `/afk`, `/giveaway`, `/shop`, `/buytitle`",
-        inline=False,
-    )
-    embed.add_field(
-        name="[Admin] Cài Đặt Server & Bảo Mật",
+        name="Xác Thực Con Người (Kênh Riêng) & 1-Click",
         value=(
-            "`/serverconfig`, `/verifypanel`, `/settempvoice`, `/setappchannel`, `/setstaffrole`, "
-            "`/settrapchannel`, `/cleartrapchannel`, `/setlogchannel`, `/setwelcome`, `/setgoodbye`, `/setautorole`"
+            "`/createverifychannel`, `/verifypanel`, `/createticketchannel`, `/setticketroles`, "
+            "`/addticketrole`, `/removeticketrole`, `/addselfrole`, `/removeselfrole`, `/createrolechannel`"
         ),
         inline=False,
     )
     embed.add_field(
-        name="[Admin] Bộ Lọc, Thông Báo & Hệ Thống",
+        name="Cà Khịa / Chửi Thẳng Mặt & Cộng Đồng",
+        value="`/chui`, `/roast`, `/tuyenadmin`, `/gopy`, `/baocao`, `/afk`, `/giveaway`, `/shop`, `/buytitle`, `/poll`, `/remind`",
+        inline=False,
+    )
+    embed.add_field(
+        name="[Admin] Chọn Kênh Anti-Link & Anti-Spam",
         value=(
-            "`/badword`, `/removebadword`, `/togglelink`, `/toggleantispam`, `/toggleantinuke`, "
-            "`/announce`, `/ticketpanel`, `/setxu`, `/settitle`, `/resetwarns`, `/botstatus`, `/sync`"
+            "`/togglelink`, `/antilinkmode`, `/addlinkchannel`, `/removelinkchannel`, `/allowlink`, `/disallowlink`,\n"
+            "`/toggleantispam`, `/antispammode`, `/addspamchannel`, `/removespamchannel`, `/allowspam`, `/disallowspam`"
         ),
         inline=False,
     )
     embed.add_field(
-        name="Moderation & Quản Lý Kênh",
-        value="`/warn`, `/mute`, `/unmute`, `/kick`, `/ban`, `/unban`, `/clean`, `/lock`, `/unlock`, `/slowmode`, `/nick`",
+        name="[Admin] Quản Lý Role, Server & Bảo Mật",
+        value=(
+            "`/serverconfig`, `/addrole`, `/removerole`, `/roleall`, `/say`, `/purgeuser`, `/membercount`,\n"
+            "`/settempvoice`, `/setappchannel`, `/setstaffrole`, `/settrapchannel`, `/cleartrapchannel`, "
+            "`/setlogchannel`, `/setwelcome`, `/setgoodbye`, `/setautorole`, `/badword`, `/removebadword`, "
+            "`/toggleantinuke`, `/announce`, `/ticketpanel`, `/setxu`, `/settitle`, `/resetwarns`, `/botstatus`, `/sync`"
+        ),
         inline=False,
     )
     embed.add_field(
-        name="Tra Cứu, Xu, Rank, Nhạc & Mini-Game",
+        name="Moderation, Tra Cứu, Xu, Rank, Nhạc & Mini-Game",
         value=(
+            "`/warn`, `/mute`, `/unmute`, `/kick`, `/ban`, `/unban`, `/clean`, `/lock`, `/unlock`, `/slowmode`, `/nick`,\n"
             "`/serverinfo`, `/userinfo`, `/roleinfo`, `/avatar`, `/panel`, `/daily`, `/rank`, `/pay`, `/loan`, "
             "`/toprich`, `/toplevel`, `/play`, `/stop`, `/taixiu`, `/daga`, `/baucua`, `/roulette`, `/blackjack`, `/slots`, `/coinflip`"
         ),
         inline=False,
     )
     await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="chui", description="Chửi / cà khịa thẳng mặt một người vui vẻ trong kênh")
+async def chui(interaction: discord.Interaction, member: discord.Member, loi_mang: str | None = None):
+    if loi_mang and loi_mang.strip():
+        clean = loi_mang.strip()[:260]
+        await interaction.response.send_message(f"🔥 {member.mention}, nghe cho rõ đây: **{clean}**")
+    else:
+        line = random.choice(ROAST_LINES).format(target=member.mention)
+        await interaction.response.send_message(f"🔥 {line}")
+
+
+@bot.tree.command(name="roast", description="Cà khịa thẳng mặt ngẫu nhiên một người")
+async def roast(interaction: discord.Interaction, member: discord.Member):
+    line = random.choice(ROAST_LINES).format(target=member.mention)
+    await interaction.response.send_message(f"💥 {line}")
 
 
 @bot.tree.command(name="tuyenadmin", description="Mở form đăng ký tuyển Admin / Staff và gửi duyệt")
@@ -1249,6 +1506,55 @@ async def buytitle(interaction: discord.Interaction, goi: app_commands.Choice[st
     u["xu"] -= price
     await update_user(interaction.user.id, u["xu"], u["warns"], u["xp"], u["level"], title_name, u["afk_reason"])
     await interaction.response.send_message(f"Chúc mừng {interaction.user.mention} đã sở hữu danh hiệu **{title_name}**!")
+
+
+@bot.tree.command(name="poll", description="Tạo thăm dò ý kiến nhanh (2 đến 4 lựa chọn)")
+async def poll(
+    interaction: discord.Interaction,
+    cau_hoi: str,
+    lua_chon_1: str,
+    lua_chon_2: str,
+    lua_chon_3: str | None = None,
+    lua_chon_4: str | None = None,
+):
+    choices = [c.strip() for c in (lua_chon_1, lua_chon_2, lua_chon_3, lua_chon_4) if c and c.strip()]
+    emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
+    lines = [f"{emojis[i]} {opt}" for i, opt in enumerate(choices)]
+    embed = discord.Embed(
+        title=f"📊 THĂM DÒ: {cau_hoi.strip()[:180]}",
+        description="\n".join(lines),
+        color=discord.Color.teal(),
+    )
+    embed.set_footer(text=f"Tạo bởi {interaction.user.display_name}")
+    await interaction.response.send_message(embed=embed)
+    msg = await interaction.original_response()
+    for i in range(len(choices)):
+        try:
+            await msg.add_reaction(emojis[i])
+        except discord.HTTPException:
+            pass
+
+
+@bot.tree.command(name="remind", description="Đặt nhắc nhở sau số phút (1 - 1440 phút)")
+async def remind(interaction: discord.Interaction, phut: int, noi_dung: str):
+    if phut < 1 or phut > 1440:
+        await interaction.response.send_message("Số phút phải từ 1 đến 1440!", ephemeral=True)
+        return
+    clean_msg = noi_dung.strip()[:300]
+    await interaction.response.send_message(f"⏰ Đã hẹn nhắc bạn sau **{phut} phút**: `{clean_msg}`", ephemeral=True)
+
+    async def _worker():
+        await asyncio.sleep(phut * 60)
+        try:
+            await interaction.user.send(f"⏰ **NHẮC NHỞ**: {clean_msg}")
+        except discord.HTTPException:
+            if isinstance(interaction.channel, discord.TextChannel):
+                try:
+                    await interaction.channel.send(f"⏰ {interaction.user.mention}, tới giờ rồi: **{clean_msg}**")
+                except discord.HTTPException:
+                    pass
+
+    asyncio.create_task(_worker())
 
 
 @bot.tree.command(name="gopy", description="Gửi góp ý cho server tới kênh quản trị")
@@ -1314,7 +1620,437 @@ async def giveaway(interaction: discord.Interaction, phan_thuong: str, mo_ta: st
     await interaction.response.send_message(embed=embed, view=GiveawayView(phan_thuong.strip()[:120], interaction.user.id))
 
 
-# --- 15. LỆNH CHỈ DÀNH CHO ADMIN ---
+# --- 16. LỆNH CHỈ ADMIN: KÊNH XÁC THỰC CON NGƯỜI, 1-CLICK TICKET & ROLE ---
+@bot.tree.command(name="createverifychannel", description="[Admin] Tạo kênh riêng có xác thực con người (Captcha) trước khi cấp Role")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def createverifychannel(
+    interaction: discord.Interaction,
+    role: discord.Role,
+    ten_kenh: str = "xac-thuc-con-nguoi",
+    category: discord.CategoryChannel | None = None,
+):
+    guild = interaction.guild
+    if not guild:
+        return
+    await interaction.response.defer(ephemeral=True)
+    await update_config(guild.id, "verify_role", role.id)
+
+    slug = "-".join(ten_kenh.strip().lower().split())[:40] or "xac-thuc-con-nguoi"
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=True, send_messages=False, read_message_history=True),
+        role: discord.PermissionOverwrite(view_channel=True, send_messages=False),
+    }
+    try:
+        ch = await guild.create_text_channel(name=slug, category=category, overwrites=overwrites, reason="Tạo kênh xác thực con người")
+    except discord.HTTPException as e:
+        await interaction.followup.send(f"Không thể tạo kênh: `{e}`", ephemeral=True)
+        return
+
+    embed = discord.Embed(
+        title="🛡️ XÁC THỰC CON NGƯỜI TRƯỚC KHI NHẬN ROLE",
+        description=(
+            f"Chào mừng bạn đến **{guild.name}**!\n"
+            f"Để chống bot/spam, hãy bấm nút **Xác Thực Con Người (Nhận Role)** bên dưới và vượt qua thử thách Captcha.\n"
+            f"Sau khi xác thực đúng, bạn sẽ tự động nhận role {role.mention}."
+        ),
+        color=discord.Color.green(),
+    )
+    await ch.send(embed=embed, view=VerifyView())
+    await interaction.followup.send(f"Đã tạo kênh xác thực {ch.mention} (cấp role **{role.name}** sau Captcha)!", ephemeral=True)
+
+
+@bot.tree.command(name="createticketchannel", description="[Admin] Tạo kênh mới + nút Ticket + chọn Role hỗ trợ ngay")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def createticketchannel(
+    interaction: discord.Interaction,
+    ten_kenh: str = "gui-ticket",
+    category: discord.CategoryChannel | None = None,
+    role_1: discord.Role | None = None,
+    role_2: discord.Role | None = None,
+    role_3: discord.Role | None = None,
+):
+    guild = interaction.guild
+    if not guild:
+        return
+    await interaction.response.defer(ephemeral=True)
+
+    chosen_roles = [r for r in (role_1, role_2, role_3) if r is not None]
+    if chosen_roles:
+        rids = [r.id for r in chosen_roles]
+        await update_config(guild.id, "ticket_roles", _serialize_id_list(rids))
+    if category:
+        await update_config(guild.id, "ticket_category", category.id)
+
+    slug = "-".join(ten_kenh.strip().lower().split())[:40] or "gui-ticket"
+    try:
+        ch = await guild.create_text_channel(name=slug, category=category, reason="Tạo kênh Ticket 1-click")
+    except discord.HTTPException as e:
+        await interaction.followup.send(f"Không thể tạo kênh mới: `{e}`", ephemeral=True)
+        return
+
+    role_text = ", ".join(r.mention for r in chosen_roles) if chosen_roles else "Mặc định Admin/Quản lý"
+    embed = discord.Embed(
+        title="🎫 TRUNG TÂM GỬI TICKET HỖ TRỢ",
+        description=(
+            "Bấm nút **Tạo Ticket Hỗ Trợ** bên dưới để mở phòng chat riêng.\n"
+            f"**Role có quyền vào xử lý Ticket:** {role_text}"
+        ),
+        color=discord.Color.teal(),
+    )
+    await ch.send(embed=embed, view=TicketOpenView())
+    await interaction.followup.send(f"Đã tạo kênh {ch.mention} kèm nút Ticket! (Role hỗ trợ: {role_text})", ephemeral=True)
+
+
+@bot.tree.command(name="setticketroles", description="[Admin] Đặt danh sách Role (1-4 role) được vào phòng Ticket riêng")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def setticketroles(
+    interaction: discord.Interaction,
+    role_1: discord.Role,
+    role_2: discord.Role | None = None,
+    role_3: discord.Role | None = None,
+    role_4: discord.Role | None = None,
+):
+    if not interaction.guild:
+        return
+    roles = [r for r in (role_1, role_2, role_3, role_4) if r is not None]
+    rids = []
+    for r in roles:
+        if r.id not in rids:
+            rids.append(r.id)
+    await update_config(interaction.guild.id, "ticket_roles", _serialize_id_list(rids))
+    await interaction.response.send_message(
+        f"Đã đặt danh sách Role xử lý Ticket: **{', '.join(r.name for r in roles)}**.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="addticketrole", description="[Admin] Thêm 1 Role vào danh sách được vào phòng Ticket")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def addticketrole(interaction: discord.Interaction, role: discord.Role):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    rids = cfg["ticket_roles"]
+    if role.id not in rids:
+        rids.append(role.id)
+        await update_config(interaction.guild.id, "ticket_roles", _serialize_id_list(rids))
+    await interaction.response.send_message(f"Đã thêm role **{role.name}** vào danh sách xử lý Ticket.", ephemeral=True)
+
+
+@bot.tree.command(name="removeticketrole", description="[Admin] Xóa 1 Role khỏi danh sách được vào phòng Ticket")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def removeticketrole(interaction: discord.Interaction, role: discord.Role):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    rids = [x for x in cfg["ticket_roles"] if x != role.id]
+    await update_config(interaction.guild.id, "ticket_roles", _serialize_id_list(rids))
+    await interaction.response.send_message(f"Đã gỡ role **{role.name}** khỏi danh sách xử lý Ticket.", ephemeral=True)
+
+
+@bot.tree.command(name="addselfrole", description="[Admin] Thêm Role vào danh sách thành viên tự lấy")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def addselfrole(interaction: discord.Interaction, role: discord.Role):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    rids = cfg["self_roles"]
+    if role.id not in rids:
+        rids.append(role.id)
+        await update_config(interaction.guild.id, "self_roles", _serialize_id_list(rids))
+    await interaction.response.send_message(f"Đã thêm role **{role.name}** vào danh sách tự chọn.", ephemeral=True)
+
+
+@bot.tree.command(name="removeselfrole", description="[Admin] Gỡ Role khỏi danh sách thành viên tự lấy")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def removeselfrole(interaction: discord.Interaction, role: discord.Role):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    rids = [x for x in cfg["self_roles"] if x != role.id]
+    await update_config(interaction.guild.id, "self_roles", _serialize_id_list(rids))
+    await interaction.response.send_message(f"Đã gỡ role **{role.name}** khỏi danh sách tự chọn.", ephemeral=True)
+
+
+@bot.tree.command(name="createrolechannel", description="[Admin] Tạo kênh riêng có menu cho thành viên tự lấy role mình muốn")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def createrolechannel(
+    interaction: discord.Interaction,
+    ten_kenh: str = "nhan-role",
+    category: discord.CategoryChannel | None = None,
+    role_1: discord.Role | None = None,
+    role_2: discord.Role | None = None,
+    role_3: discord.Role | None = None,
+    role_4: discord.Role | None = None,
+):
+    guild = interaction.guild
+    if not guild:
+        return
+    await interaction.response.defer(ephemeral=True)
+
+    cfg = await get_server_config(guild.id)
+    rids = list(cfg["self_roles"])
+    for r in (role_1, role_2, role_3, role_4):
+        if r and r.id not in rids:
+            rids.append(r.id)
+    await update_config(guild.id, "self_roles", _serialize_id_list(rids))
+
+    slug = "-".join(ten_kenh.strip().lower().split())[:40] or "nhan-role"
+    try:
+        ch = await guild.create_text_channel(name=slug, category=category, reason="Tạo kênh lấy Role tự chọn")
+    except discord.HTTPException as e:
+        await interaction.followup.send(f"Không thể tạo kênh: `{e}`", ephemeral=True)
+        return
+
+    role_mentions = [f"<@&{rid}>" for rid in rids if guild.get_role(rid)]
+    embed = discord.Embed(
+        title="🎭 CHỌN ROLE TỰ ĐỘNG",
+        description=(
+            "Bấm vào menu bên dưới để tự lấy hoặc gỡ role anh em thích:\n"
+            + ("\n".join(f"• {m}" for m in role_mentions) if role_mentions else "Chưa có role nào.")
+        ),
+        color=discord.Color.blurple(),
+    )
+    await ch.send(embed=embed, view=SelfRoleView(rids))
+    await interaction.followup.send(f"Đã tạo kênh lấy role {ch.mention}!", ephemeral=True)
+
+
+@bot.tree.command(name="addrole", description="[Admin] Cấp 1 Role cho thành viên")
+@app_commands.default_permissions(manage_roles=True)
+@app_commands.checks.has_permissions(manage_roles=True)
+async def addrole(interaction: discord.Interaction, member: discord.Member, role: discord.Role):
+    await member.add_roles(role, reason=f"Cấp role bởi {interaction.user}")
+    await interaction.response.send_message(f"Đã cấp role **{role.name}** cho {member.mention}.")
+
+
+@bot.tree.command(name="removerole", description="[Admin] Gỡ 1 Role khỏi thành viên")
+@app_commands.default_permissions(manage_roles=True)
+@app_commands.checks.has_permissions(manage_roles=True)
+async def removerole(interaction: discord.Interaction, member: discord.Member, role: discord.Role):
+    await member.remove_roles(role, reason=f"Gỡ role bởi {interaction.user}")
+    await interaction.response.send_message(f"Đã gỡ role **{role.name}** khỏi {member.mention}.")
+
+
+@bot.tree.command(name="roleall", description="[Admin] Cấp hoặc gỡ 1 Role hàng loạt cho toàn bộ thành viên")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.choices(
+    hanh_dong=[
+        app_commands.Choice(name="Cấp role cho tất cả member", value="add"),
+        app_commands.Choice(name="Gỡ role khỏi tất cả member", value="remove"),
+    ]
+)
+async def roleall(interaction: discord.Interaction, hanh_dong: app_commands.Choice[str], role: discord.Role):
+    if not interaction.guild:
+        return
+    await interaction.response.defer(ephemeral=True)
+    changed = 0
+    for m in interaction.guild.members:
+        if m.bot:
+            continue
+        try:
+            if hanh_dong.value == "add" and role not in m.roles:
+                await m.add_roles(role, reason="Roleall add")
+                changed += 1
+            elif hanh_dong.value == "remove" and role in m.roles:
+                await m.remove_roles(role, reason="Roleall remove")
+                changed += 1
+        except discord.HTTPException:
+            pass
+    await interaction.followup.send(f"Hoàn tất! Đã cập nhật role **{role.name}** cho **{changed}** thành viên.", ephemeral=True)
+
+
+@bot.tree.command(name="say", description="[Admin] Cho bot gửi tin nhắn thay vào kênh")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.checks.has_permissions(manage_messages=True)
+async def say(interaction: discord.Interaction, noi_dung: str, channel: discord.TextChannel | None = None):
+    target = channel or interaction.channel
+    if not isinstance(target, discord.TextChannel):
+        return
+    await target.send(noi_dung[:1900])
+    await interaction.response.send_message(f"Đã gửi tin nhắn vào {target.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="purgeuser", description="[Admin] Xóa các tin nhắn gần đây của 1 thành viên trong kênh")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.checks.has_permissions(manage_messages=True)
+async def purgeuser(interaction: discord.Interaction, member: discord.Member, so_luong_quet: int = 50):
+    if not isinstance(interaction.channel, discord.TextChannel):
+        return
+    limit_val = max(1, min(100, so_luong_quet))
+    await interaction.response.defer(ephemeral=True)
+    deleted = await interaction.channel.purge(limit=limit_val, check=lambda m: m.author.id == member.id)
+    await interaction.followup.send(f"Đã xóa **{len(deleted)}** tin nhắn của {member.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="membercount", description="Xem thống kê số lượng thành viên và bot của server")
+async def membercount(interaction: discord.Interaction):
+    g = interaction.guild
+    if not g:
+        return
+    bots = sum(1 for m in g.members if m.bot)
+    humans = (g.member_count or 0) - bots
+    embed = discord.Embed(title=f"THỐNG KÊ THÀNH VIÊN — {g.name}", color=discord.Color.green())
+    embed.add_field(name="Tổng cộng", value=str(g.member_count), inline=True)
+    embed.add_field(name="Thành viên thật", value=str(max(0, humans)), inline=True)
+    embed.add_field(name="Bot", value=str(bots), inline=True)
+    await interaction.response.send_message(embed=embed)
+
+
+# --- 17. LỆNH CHỈ ADMIN: CHỌN KÊNH ANTI-LINK & ANTI-SPAM ---
+@bot.tree.command(name="antilinkmode", description="[Admin] Chọn phạm vi chặn link: toàn server hoặc chỉ các kênh đã chọn")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.choices(
+    che_do=[
+        app_commands.Choice(name="Toàn server (trừ kênh cho phép gửi link)", value="all"),
+        app_commands.Choice(name="Chỉ chặn ở danh sách kênh đã chọn", value="selected"),
+    ]
+)
+async def antilinkmode(interaction: discord.Interaction, che_do: app_commands.Choice[str]):
+    if not interaction.guild:
+        return
+    await update_config(interaction.guild.id, "antilink_mode", che_do.value)
+    await interaction.response.send_message(f"Đã đổi chế độ Anti-Link sang: **{che_do.name}**.")
+
+
+@bot.tree.command(name="addlinkchannel", description="[Admin] Thêm kênh vào danh sách bị chặn gửi link")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def addlinkchannel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    ids = cfg["antilink_channels"]
+    if channel.id not in ids:
+        ids.append(channel.id)
+        await update_config(interaction.guild.id, "antilink_channels", _serialize_id_list(ids))
+    allow_ids = [x for x in cfg["allowlink_channels"] if x != channel.id]
+    await update_config(interaction.guild.id, "allowlink_channels", _serialize_id_list(allow_ids))
+    await interaction.response.send_message(f"Đã thêm {channel.mention} vào danh sách **kênh bị chặn link**.")
+
+
+@bot.tree.command(name="removelinkchannel", description="[Admin] Gỡ kênh khỏi danh sách bị chặn gửi link")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def removelinkchannel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    ids = [x for x in cfg["antilink_channels"] if x != channel.id]
+    await update_config(interaction.guild.id, "antilink_channels", _serialize_id_list(ids))
+    await interaction.response.send_message(f"Đã gỡ {channel.mention} khỏi danh sách kênh bị chặn link.")
+
+
+@bot.tree.command(name="allowlink", description="[Admin] Cho phép gửi link tự do tại 1 kênh (miễn trừ Anti-Link)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def allowlink(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    allow_ids = cfg["allowlink_channels"]
+    if channel.id not in allow_ids:
+        allow_ids.append(channel.id)
+        await update_config(interaction.guild.id, "allowlink_channels", _serialize_id_list(allow_ids))
+    block_ids = [x for x in cfg["antilink_channels"] if x != channel.id]
+    await update_config(interaction.guild.id, "antilink_channels", _serialize_id_list(block_ids))
+    await interaction.response.send_message(f"Đã **cho phép gửi link tự do** tại {channel.mention}!")
+
+
+@bot.tree.command(name="disallowlink", description="[Admin] Tắt miễn trừ gửi link tại 1 kênh")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def disallowlink(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    allow_ids = [x for x in cfg["allowlink_channels"] if x != channel.id]
+    await update_config(interaction.guild.id, "allowlink_channels", _serialize_id_list(allow_ids))
+    await interaction.response.send_message(f"Đã tắt miễn trừ gửi link tại {channel.mention}.")
+
+
+@bot.tree.command(name="antispammode", description="[Admin] Chọn phạm vi chống spam: toàn server hoặc chỉ các kênh đã chọn")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.choices(
+    che_do=[
+        app_commands.Choice(name="Toàn server (trừ kênh cho phép chat nhanh)", value="all"),
+        app_commands.Choice(name="Chỉ chống spam ở danh sách kênh đã chọn", value="selected"),
+    ]
+)
+async def antispammode(interaction: discord.Interaction, che_do: app_commands.Choice[str]):
+    if not interaction.guild:
+        return
+    await update_config(interaction.guild.id, "antispam_mode", che_do.value)
+    await interaction.response.send_message(f"Đã đổi chế độ Anti-Spam sang: **{che_do.name}**.")
+
+
+@bot.tree.command(name="addspamchannel", description="[Admin] Thêm kênh vào danh sách bị chống spam nhanh")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def addspamchannel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    ids = cfg["antispam_channels"]
+    if channel.id not in ids:
+        ids.append(channel.id)
+        await update_config(interaction.guild.id, "antispam_channels", _serialize_id_list(ids))
+    allow_ids = [x for x in cfg["allowspam_channels"] if x != channel.id]
+    await update_config(interaction.guild.id, "allowspam_channels", _serialize_id_list(allow_ids))
+    await interaction.response.send_message(f"Đã thêm {channel.mention} vào danh sách **kênh chống spam**.")
+
+
+@bot.tree.command(name="removespamchannel", description="[Admin] Gỡ kênh khỏi danh sách bị chống spam nhanh")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def removespamchannel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    ids = [x for x in cfg["antispam_channels"] if x != channel.id]
+    await update_config(interaction.guild.id, "antispam_channels", _serialize_id_list(ids))
+    await interaction.response.send_message(f"Đã gỡ {channel.mention} khỏi danh sách kênh chống spam.")
+
+
+@bot.tree.command(name="allowspam", description="[Admin] Cho phép nhắn nhanh tại 1 kênh (miễn trừ Anti-Spam)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def allowspam(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    allow_ids = cfg["allowspam_channels"]
+    if channel.id not in allow_ids:
+        allow_ids.append(channel.id)
+        await update_config(interaction.guild.id, "allowspam_channels", _serialize_id_list(allow_ids))
+    block_ids = [x for x in cfg["antispam_channels"] if x != channel.id]
+    await update_config(interaction.guild.id, "antispam_channels", _serialize_id_list(block_ids))
+    await interaction.response.send_message(f"Đã **miễn trừ Anti-Spam** cho kênh {channel.mention}!")
+
+
+@bot.tree.command(name="disallowspam", description="[Admin] Tắt miễn trừ Anti-Spam tại 1 kênh")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def disallowspam(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not interaction.guild:
+        return
+    cfg = await get_server_config(interaction.guild.id)
+    allow_ids = [x for x in cfg["allowspam_channels"] if x != channel.id]
+    await update_config(interaction.guild.id, "allowspam_channels", _serialize_id_list(allow_ids))
+    await interaction.response.send_message(f"Đã tắt miễn trừ Anti-Spam tại {channel.mention}.")
+
+
+# --- 18. LỆNH CHỈ ADMIN KHÁC ---
 @bot.tree.command(name="serverconfig", description="[Admin] Xem toàn bộ cấu hình hiện tại của Server")
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
@@ -1326,6 +2062,12 @@ async def serverconfig(interaction: discord.Interaction):
 
     def fmt_ch(cid):
         return f"<#{cid}>" if cid else "`Chưa đặt`"
+
+    def fmt_ch_list(cids):
+        return ", ".join(f"<#{x}>" for x in cids[:12]) if cids else "`Trống`"
+
+    def fmt_role_list(rids):
+        return ", ".join(f"<@&{x}>" for x in rids[:12]) if rids else "`Mặc định Admin/Mod`"
 
     def fmt_role(rid):
         return f"<@&{rid}>" if rid else "`Chưa đặt`"
@@ -1340,19 +2082,22 @@ async def serverconfig(interaction: discord.Interaction):
     embed.add_field(name="Auto Role", value=fmt_role(cfg["auto_role"]), inline=True)
     embed.add_field(name="Verify Role", value=fmt_role(cfg["verify_role"]), inline=True)
     embed.add_field(name="Staff Role", value=fmt_role(cfg["staff_role"]), inline=True)
+    embed.add_field(name="Role Xử Lý Ticket", value=fmt_role_list(cfg["ticket_roles"]), inline=False)
+    embed.add_field(name="Self-Role Tự Chọn", value=fmt_role_list(cfg["self_roles"]), inline=False)
     embed.add_field(
-        name="Bảo Mật Tự Động",
-        value=(
-            f"Anti-Link: **{'BẬT' if cfg['antilink'] else 'TẮT'}** | "
-            f"Anti-Spam: **{'BẬT' if cfg['antispam'] else 'TẮT'}** | "
-            f"Anti-Nuke: **{'BẬT' if cfg['antinuke'] else 'TẮT'}**"
-        ),
+        name=f"Anti-Link ({'BẬT' if cfg['antilink'] else 'TẮT'} — Mode: {cfg['antilink_mode']})",
+        value=f"Kênh chặn: {fmt_ch_list(cfg['antilink_channels'])}\nKênh cho phép link: {fmt_ch_list(cfg['allowlink_channels'])}",
+        inline=False,
+    )
+    embed.add_field(
+        name=f"Anti-Spam ({'BẬT' if cfg['antispam'] else 'TẮT'} — Mode: {cfg['antispam_mode']}) | Anti-Nuke: {'BẬT' if cfg['antinuke'] else 'TẮT'}",
+        value=f"Kênh chặn spam: {fmt_ch_list(cfg['antispam_channels'])}\nKênh miễn trừ spam: {fmt_ch_list(cfg['allowspam_channels'])}",
         inline=False,
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-@bot.tree.command(name="verifypanel", description="[Admin] Đăng bảng Nội Quy & nút Xác Minh nhận Role")
+@bot.tree.command(name="verifypanel", description="[Admin] Đăng bảng Nội Quy & nút Xác Minh Con Người nhận Role")
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def verifypanel(interaction: discord.Interaction, role: discord.Role, noi_quy: str = "1. Tôn trọng mọi người.\n2. Không spam, không gửi link độc hại.\n3. Tuân thủ hướng dẫn của Admin/Staff."):
@@ -1360,12 +2105,12 @@ async def verifypanel(interaction: discord.Interaction, role: discord.Role, noi_
         return
     await update_config(interaction.guild.id, "verify_role", role.id)
     embed = discord.Embed(
-        title=f"📜 NỘI QUY & XÁC MINH — {interaction.guild.name}",
-        description=f"{noi_quy}\n\nBấm nút **Tôi Đồng Ý & Xác Minh** bên dưới để nhận role {role.mention} và mở khóa các kênh!",
+        title=f"🛡️ NỘI QUY & XÁC THỰC CON NGƯỜI — {interaction.guild.name}",
+        description=f"{noi_quy}\n\nBấm nút **Xác Thực Con Người (Nhận Role)** bên dưới và giải Captcha để nhận role {role.mention}!",
         color=discord.Color.green(),
     )
     await interaction.channel.send(embed=embed, view=VerifyView())
-    await interaction.response.send_message(f"Đã đăng bảng Verify (cấp role **{role.name}**).", ephemeral=True)
+    await interaction.response.send_message(f"Đã đăng bảng Xác Thực Con Người (cấp role **{role.name}**).", ephemeral=True)
 
 
 @bot.tree.command(name="settempvoice", description="[Admin] Chọn kênh Voice làm trạm tạo phòng thoại riêng tự động")
@@ -1408,7 +2153,7 @@ async def botstatus(interaction: discord.Interaction):
     minutes, seconds = divmod(rem, 60)
     latency_ms = round(bot.latency * 1000)
     db_size = os.path.getsize(DB_FILE) if os.path.exists(DB_FILE) else 0
-    embed = discord.Embed(title="TRẠNG THÁI BOT V10", color=discord.Color.green())
+    embed = discord.Embed(title="TRẠNG THÁI BOT V13", color=discord.Color.green())
     embed.add_field(name="Ping WebSocket", value=f"{latency_ms} ms", inline=True)
     embed.add_field(name="Uptime", value=f"{hours}h {minutes}m {seconds}s", inline=True)
     embed.add_field(name="Python", value=sys.version.split()[0], inline=True)
@@ -1631,7 +2376,7 @@ async def sync_cmd(interaction: discord.Interaction):
     await interaction.followup.send(f"Đã đồng bộ **{len(synced)}** lệnh.", ephemeral=True)
 
 
-# --- 16. MODERATION & QUẢN LÝ KÊNH ---
+# --- 19. MODERATION & QUẢN LÝ KÊNH ---
 @bot.tree.command(name="warn", description="Cảnh cáo thành viên")
 @app_commands.checks.has_permissions(kick_members=True)
 async def warn(interaction: discord.Interaction, member: discord.Member, ly_do: str):
@@ -1754,7 +2499,7 @@ async def slowmode(interaction: discord.Interaction, giay: int, channel: discord
     await interaction.response.send_message(f"Đã đặt slowmode `{giay}s` cho {target.mention}.")
 
 
-# --- 17. TRA CỨU, XU, RANK & MINI-GAME ---
+# --- 20. TRA CỨU, XU, RANK & MINI-GAME ---
 @bot.tree.command(name="serverinfo", description="Xem thông tin chi tiết server")
 async def serverinfo(interaction: discord.Interaction):
     g = interaction.guild
@@ -1805,7 +2550,7 @@ async def avatar(interaction: discord.Interaction, member: discord.User | None =
 
 @bot.tree.command(name="panel", description="Mở bảng nút bấm nhanh")
 async def panel(interaction: discord.Interaction):
-    embed = discord.Embed(title="BẢNG ĐIỀU KHIỂN NHANH V10", description="Bấm nút bên dưới để thao tác.", color=discord.Color.gold())
+    embed = discord.Embed(title="BẢNG ĐIỀU KHIỂN NHANH V13", description="Bấm nút bên dưới để thao tác.", color=discord.Color.gold())
     await interaction.response.send_message(embed=embed, view=QuickPanelView())
 
 
