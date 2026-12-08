@@ -1,0 +1,6 @@
+discord.py[voice]>=2.4.0
+flask
+yt-dlp[default]
+imageio-ffmpeg
+aiohttp
+Pillow
